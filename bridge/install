@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")"
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ required")'
+command -v cage >/dev/null || { echo "Install the Cage CLI first" >&2; exit 1; }
+bin="$HOME/.local/bin"
+base="$HOME/.local/share/cage-bridge/bin"
+mkdir -p "$bin" "$base"
+target="$bin/cage-bridge"
+if [ -e "$target" ] || [ -L "$target" ]; then
+    [ "$(readlink "$target")" = "$base/cage-bridge" ] || { echo "Existing $target kept" >&2; exit 1; }
+fi
+for file in cage-bridge tools.py vault.py host.py client.py approve.swift; do
+    install -m 700 "$file" "$base/$file"
+done
+[ -L "$target" ] || ln -s "$base/cage-bridge" "$target"
+echo "Installed $target"

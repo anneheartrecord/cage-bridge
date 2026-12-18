@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Mac entry point for a local Claude Cage Debian guest."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+WORKTREES = Path("/private/tmp/cage-worktrees")
+CAGE = "cage"
+
+
+def run(*args, **kw):
+    return sp.run(args, check=True, **kw)
+
+
+def agent(operation, body=None):
+    args = [CAGE, "agent", "call", operation]
+    if body is not None:
+        args += ["--input", "-"]
+    result = sp.run(
+        args,
+        check=False,
+        stdin=sp.DEVNULL if body is None else None,
+        input=json.dumps(body) if body is not None else None,
+        text=True,
+        stdout=sp.PIPE,
+    )
+    obj = json.loads(result.stdout)
+    if result.returncode or obj.get("status") != "completed":
+        raise ValueError(obj.get("error", {}).get("message", "Cage operation failed"))
+    return obj["data"]
+
+
+def guest(*args, **kw):
+    return run(CAGE, "run", *args, **kw)
+
+
+def roots(status):
+    return [
+        Path(p) for group in status.get("project_groups", []) for p in group["folders"]
+    ]
+
+
+def validate(path):
+    path = Path(path).expanduser().absolute()
+    if (
+        path == WORKTREES
+        and path.exists()
+        and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077)
+    ):
+        raise ValueError("Worktree directory must be private and owned by you")
+    if path == WORKTREES and not os.path.lexists(path):
+        return path
+    if not path.is_dir() or path.resolve() != path:
+        raise ValueError(f"Use a real directory without symlinks: {path}")
+    if path != WORKTREES and (
+        HOME not in path.parents
+        or path.relative_to(HOME).parts[0] == "Library"
+        or any(x.startswith(".") for x in path.relative_to(HOME).parts)
+    ):
+        raise ValueError("Choose a visible folder under your home, outside Library")
+    return path
+
+
+# Never replace a guest's real directory, even if it is empty.
+VERIFY = """
+import os, sys
+from pathlib import Path
+for value in sys.argv[1:]:
+    p=Path(value)
+    if not any(os.path.ismount(x) and x != Path('/') for x in (p,*p.parents)) or not p.is_dir():
+        sys.exit(f"Missing mount: {p}")
+    print("OK",p)
+"""
+LINK = """
+    if p.parent == Path(home):
+        alias=Path.home()/p.name
+        if not os.path.lexists(alias):
+            alias.symlink_to(p, target_is_directory=True)
+        elif alias.resolve()!=p:
+            print("Existing guest path kept:",alias)
+"""
+
+
+def setup(args, status):
+    requested = list(args.folders)
+    if args.worktrees:
+        requested.append(WORKTREES)
+    if not requested and not args.tools and not args.vault:
+        raise ValueError("Pass a folder or --worktrees. No folders shared.")
+    paths = list(dict.fromkeys(validate(p) for p in requested))
+    existing = roots(status)
+    added = [
+        p
+        for p in paths
+        if p not in existing and not any(r in p.parents for r in existing + paths)
+    ]
+    for path in paths:
+        print("Share read/write:" if path in added else "Covered:", path)
+    if args.tools:
+        print("Enable Mac prompt broker with per-request approval")
+    if args.vault:
+        print("Install auth-vault CLI on Mac and guest")
+    if args.preview:
+        return
+    if WORKTREES in paths:
+        WORKTREES.mkdir(mode=0o700, exist_ok=True)
+        validate(WORKTREES)
+    if added:
+        agent("project.save", {"name": args.name, "folders": list(map(str, added))})
+    if paths:
+        guest(
+            "python3",
+            "-c",
+            "import sys; home=sys.argv.pop(1)\n" + VERIFY + LINK,
+            HOME,
+            *paths,
+        )
+    if args.vault:
+        run(sys.executable, "-I", HERE / "vault.py")
+    if args.tools:
+        tools("install", agent("status"))
+
+
+def doctor(status):
+    res = agent("resources.get")
+    print(
+        f"Cage {res['disk_gib']} GiB · network {'online' if status.get('network_open') else 'offline'}"
+    )
+    if status.get("project_errors"):
+        raise ValueError("Cage reports mount errors. Inspect cage status.")
+    guest("python3", "-c", VERIFY, *roots(status))
+    guest(
+        "sh",
+        "-c",
+        """df -h /; for tool in git gh gcloud kubectl auth-vault mac-codex mac-agy; do
+        command -v "$tool" || echo "optional tool missing: $tool"
+    done""",
+    )
+
+
+def session(args):
+    name = args.name
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
+        raise ValueError("Invalid vault name")
+    target = "bridge-" + name
+    if args.action != "push":
+        guest("auth-vault", args.action, target)
+        return
+    vault = shutil.which("auth-vault") or HOME / ".agent-harness/bin/auth-vault.py"
+    status = run(vault, "status", name, text=True, stdout=sp.PIPE).stdout
+    domain = re.search(r"domain=([a-zA-Z0-9.-]+)(?:,|\))", status)
+    if not domain or domain[1] in ("-", "None"):
+        raise ValueError("Store a named vault entry with a domain first")
+    ttl = args.hours
+    if not 0 < ttl <= 24:
+        raise ValueError("Lifetime must be within 24 hours")
+    expiry = re.search(r"exp=(\d{4}-\d\d-\d\d \d\d:\d\d)", status)
+    if expiry:
+        ttl = min(
+            ttl,
+            (dt.datetime.fromisoformat(expiry[1]) - dt.datetime.now()).total_seconds()
+            / 3600,
+        )
+    if ttl <= 0:
+        raise ValueError("Renew the session on Mac first")
+    guest("sh", "-ec", "command -v auth-vault >/dev/null")
+    # Never pass headers in argv, logs or the shared file system.
+    with sp.Popen(
+        [vault, "get", name, "--header"], stdout=sp.PIPE, stderr=sp.DEVNULL
+    ) as source:
+        try:
+            guest(
+                "auth-vault",
+                "set",
+                target,
+                "--type",
+                "headers",
+                "--stdin",
+                "--domain",
+                domain[1],
+                "--ttl-hours",
+                str(ttl),
+                stdin=source.stdout,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+        finally:
+            source.stdout.close()
+        if source.wait():
+            raise ValueError("Vault export failed")
+    guest("auth-vault", "status", target)
+
+
+def gcp(args):
+    helper = shutil.which("cage-gcp")
+    if helper:
+        run(helper, args.action)
+    elif args.action == "sync":
+        raise ValueError("Mac sync requires cage-gcp. Use gcp login for a new VM.")
+    else:
+        if args.action == "login":
+            guest("gcloud", "auth", "login", "--no-launch-browser", "--update-adc")
+        guest(
+            "sh",
+            "-ec",
+            """gcloud auth print-access-token >/dev/null
+gcloud auth application-default print-access-token >/dev/null
+echo 'gcloud + ADC OK'""",
+        )
+
+
+def tools(action, status):
+    run(
+        sys.executable,
+        "-I",
+        HERE / "tools.py",
+        action,
+        status["environment_directory"],
+        *roots(status),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("doctor", help="Check mounts, network and guest tools")
+    p = sub.add_parser("setup", help="Share explicit Mac folders read/write")
+    p.add_argument("folders", nargs="*")
+    p.add_argument("--name", default="Cage Bridge")
+    p.add_argument("--preview", action="store_true")
+    p.add_argument("--worktrees", action="store_true")
+    p.add_argument(
+        "--vault",
+        action="store_true",
+        help="Install pinned agent-auth-vault on both sides",
+    )
+    p.add_argument("--tools", action="store_true", help="Install the Mac prompt broker")
+    p = sub.add_parser(
+        "session", help="Copy one named auth-vault session or manage its guest copy"
+    )
+    p.add_argument("action", choices=["push", "status", "delete"])
+    p.add_argument("name")
+    p.add_argument("--hours", type=float, default=8)
+    p = sub.add_parser("gcp", help="Use cage-gcp or the guest gcloud sign-in flow")
+    p.add_argument(
+        "action", choices=["login", "sync", "check"], default="login", nargs="?"
+    )
+    p = sub.add_parser("tools", help="Mac prompt bridge for Codex and agy")
+    p.add_argument("action", choices=["install", "remove"])
+    args = parser.parse_args()
+    if args.cmd == "tools" and args.action == "remove":
+        tools("remove", {"environment_directory": ""})
+        return
+    status = agent("status")
+    if not status.get("ready"):
+        raise ValueError("Start your local Debian guest with cage start first")
+    if args.cmd == "setup":
+        setup(args, status)
+    elif args.cmd == "doctor":
+        doctor(status)
+    elif args.cmd == "session":
+        session(args)
+    elif args.cmd == "gcp":
+        gcp(args)
+    else:
+        tools(args.action, status)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except sp.CalledProcessError as err:
+        sys.exit(
+            f"Command failed (exit {err.returncode}). Check Cage and the required CLI."
+        )
+    except (ValueError, OSError, KeyError) as err:
+        sys.exit(str(err))

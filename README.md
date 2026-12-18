@@ -1,3 +1,89 @@
+# Cage Bridge
+
+**简体中文** · [English](README_EN.md) · [上游 Claude Cage](https://github.com/Lee-xeo/Claude-Cage)
+
+![License](https://img.shields.io/badge/license-MIT-blue) ![Language](https://img.shields.io/badge/language-Python%203.10%2B-3776AB) ![Host](https://img.shields.io/badge/macOS-Debian%20guest-222)
+
+让虚机里的 Claude 直接改 Mac 上的项目，按需使用一个网站的登录态，也能请 Mac 上的 Codex 或 agy 处理一段提示词。**共享目录里的改动和删除会直接影响 Mac 原文件。**
+
+这是 Claude Cage 的独立衍生项目。新增代码在 [bridge](bridge) 目录，复用已安装的 Cage 和现有虚机，无需重新编译桌面应用。下方的上游介绍和下载链接仍指向原版 Cage。
+
+## 五分钟上手
+
+Mac 上先安装 [Claude Cage](https://claude-cage.com/)，完成本地 Debian 环境初始化，确认终端能用 `cage`、Git 和 Python 3.10 以上版本。以下示例只共享一个工作目录。
+
+```bash
+git clone https://github.com/anneheartrecord/cage-bridge.git
+cd cage-bridge
+./bridge/install
+export PATH="$HOME/.local/bin:$PATH"
+cage start
+mkdir -p "$HOME/Projects"
+cage-bridge setup --preview ~/Projects --worktrees
+cage-bridge setup ~/Projects --worktrees
+cage-bridge doctor
+cd ~/Projects && cage claude
+```
+
+需要桌面、下载或知识库时，在 Mac 端追加已有目录。Cage 保存共享关系，重复运行会复用已共享的路径。虚机可直接使用 Mac 绝对路径。遇到已有的同名用户目录，工具保留原目录。
+
+```bash
+cage-bridge setup ~/Desktop ~/Downloads ~/Documents/knowledge-base
+```
+
+- **文件**。选择目录时也要考虑其中的隐藏文件和私密子目录。工具拒绝共享整个家目录、家目录下的隐藏路径、Library 及符号链接。取消授权时，在 Cage 工作台编辑对应项目的文件夹。
+
+- **工作树**。`--worktrees` 共享 `/private/tmp/cage-worktrees/`，新建 Git worktree 时把它用作父目录。文件占用 Mac 空间，临时目录可能被系统清理，及时提交需要保留的改动。
+
+## 让 Claude 使用指定网站的 Cookie
+
+在 Mac 上用 `--vault` 安装两端的 [agent-auth-vault](https://github.com/anneheartrecord/agent-auth-vault)，保留已有命令。先在自己有权使用的网站复制请求头，执行下面的导入命令。已有条目可以跳过导入。
+
+```bash
+cage-bridge setup --vault
+pbpaste | auth-vault import-headers demo --prefer cookie --domain example.com --stdin
+cage-bridge session push demo --hours 2
+cage-bridge session status demo
+```
+
+在虚机中使用 `bridge-demo`，把示例域名和路径换成对应网站的 HTTPS 接口。先核对域名。Cookie 可能赋予写权限，域名是提示信息，无法限制虚机进程如何使用凭据。
+
+```bash
+auth-vault status bridge-demo
+auth-vault get bridge-demo --curl-config | curl -K - https://example.com/api/me
+```
+
+用完后在 Mac 执行 `cage-bridge session delete demo` 删除虚机副本。默认有效期 8 小时，最长 24 小时，已知的原到期时间更早时取原期限。期限由工具检查，服务端会话仍需在网站上撤销。同步只传输选中条目的请求头，不会导出浏览器数据库或把 Cookie 注入浏览器。仅向可信虚机传输。
+
+## 从虚机调用 Mac 上的工具
+
+Mac 需安装 Swift 编译器，并登录 Codex 或 agy。先在 Mac 运行 `cage-bridge tools install`。回到虚机执行以下命令。
+
+```bash
+bridge-codex exec '请解释当前项目怎么启动'
+bridge-agy -p '请概括 README 的内容'
+```
+
+每次发送提示词都要在 Mac 弹窗核对工具、目录和内容。版本查询免确认。Codex 使用只读沙箱，agy 使用计划模式和沙箱。共享目录以安装时的列表为准，其余请求使用临时目录。共享关系变化后重新安装服务。提示和回复经过共享队列，同一虚机的进程可能读到，请勿输入密钥。确认后内容可能发给相应的模型服务。
+
+工具在 Mac 上安装用户级 LaunchAgent，保留已有同名命令。用 `cage-bridge tools remove` 停用服务并移除本工具创建的虚机命令。先处理完正在进行的请求。
+
+## GCP 登录与检查
+
+在 Mac 执行 `cage-bridge gcp login` 和 `cage-bridge gcp check`。默认使用虚机的 gcloud，按终端提示在 Mac 浏览器完成授权，同时设置应用默认凭据。需预先在虚机安装 Google Cloud CLI。
+
+已有自定义 `cage-gcp` 的 Mac 会优先调用它，也支持 `cage-bridge gcp sync`。该适配器由使用者自行提供，仓库不包含任何组织的账号、集群或认证数据库。未安装适配器时可直接用登录流程。
+
+## 开发与验证
+
+```bash
+python3 -m unittest discover -s bridge -v
+```
+
+安装脚本把程序复制到 `~/.local/share/cage-bridge/bin`，入口放在 `~/.local/bin`。更新后重跑安装脚本，启用了 Mac 工具的用户再执行一次 `cage-bridge tools install`。提交前请勿把本机配置、登录态或运行队列放进源码目录。
+
+---
+
 <div align="center">
 
 <h1>Claude Cage</h1>
